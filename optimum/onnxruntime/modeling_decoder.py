@@ -185,9 +185,8 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
                 "To re-export your model, simply set `export=True` as in `from_pretrained(..., export=True, use_cache=True)`."
             )
 
-        if self.config.model_type in {"gemma", "gemma3_text", "gpt_oss", "nemotron"}:
-            self.embed_size_per_head = self.config.head_dim
-        elif self.config.model_type == "gemma3":
+        cache_shape = self.input_shapes.get("past_key_values.0.key", ())
+        if self.config.model_type == "gemma3":
             self.embed_size_per_head = self.config.text_config.head_dim
         elif self.old_gpt_bigcode_modeling:
             # (before v4.54) GPT BigCode fuses keys and values in one tensor, doubling the head dimension
@@ -196,14 +195,24 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
             # For deepseek_v3, keys and values have different head dimensions
             self.qk_head_dim = self.config.qk_rope_head_dim + self.config.qk_nope_head_dim
             self.v_head_dim = self.config.v_head_dim
+        elif len(cache_shape) == 4 and isinstance(cache_shape[3], int):
+            self.embed_size_per_head = cache_shape[3]
+        elif (
+            self.config.model_type in {"gemma", "gemma2", "gemma3_text", "gpt_oss", "nemotron", "qwen3", "qwen3_moe"}
+            and getattr(self.config, "head_dim", None) is not None
+        ):
+            self.embed_size_per_head = self.config.head_dim
         else:
             self.embed_size_per_head = self.config.hidden_size // self.config.num_attention_heads
 
-        if self.config.model_type in {
+        if len(cache_shape) == 4 and isinstance(cache_shape[1], int):
+            self.num_key_value_heads = cache_shape[1]
+        elif self.config.model_type in {
             "arcee",
             "deepseek_v3",
             "cohere",
             "gemma",
+            "gemma2",
             "gemma3_text",
             "glm",
             "granite",

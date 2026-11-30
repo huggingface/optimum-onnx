@@ -21,7 +21,7 @@ from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from onnxruntime import InferenceSession, SessionOptions
 from parameterized import parameterized
 from testing_utils import MODEL_NAMES, SEED, ORTModelTestMixin
-from transformers import AutoModelForCausalLM, AutoTokenizer, PretrainedConfig, set_seed
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PretrainedConfig, set_seed
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.generation import GenerationConfig
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
@@ -518,6 +518,30 @@ class ORTModelForCausalLMIntegrationTest(ORTModelTestMixin):
             )
 
     # NUMERICAL CONSISTENCY WITH TRANSFORMERS
+    @unittest.skipUnless(is_transformers_version(">=", str(Gemma2OnnxConfig.MIN_TRANSFORMERS_VERSION)), "needs Gemma2")
+    def test_export_and_decode_with_explicit_kv_dimensions(self):
+        config = AutoConfig.for_model(
+            "gemma2",
+            vocab_size=128,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+        )
+        model = AutoModelForCausalLM.from_config(config).eval()
+        with tempfile.TemporaryDirectory() as model_dir:
+            model.save_pretrained(model_dir)
+            decoder = self.ORTMODEL_CLASS.from_pretrained(model_dir, export=True, use_cache=True, use_io_binding=True)
+            input_ids = torch.tensor([[1, 3, 5]])
+            attention_mask = torch.ones_like(input_ids)
+            with torch.no_grad():
+                expected = model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)
+            inputs = {"input_ids": input_ids, "attention_mask": attention_mask}
+            result = decoder(**inputs, use_cache=True)
+            self.compare_logits(inputs, expected, result, decoder)
+
     @parameterized.expand(grid_parameters({"model_arch": SUPPORTED_ARCHITECTURES, "use_cache": [True, False]}))
     def test_compare_logits_to_transformers(self, test_name: str, model_arch: str, use_cache: bool):
         trust_remote_code = model_arch in self.TRUST_REMOTE_CODE_MODELS
