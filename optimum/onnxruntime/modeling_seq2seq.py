@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
@@ -176,6 +176,9 @@ SPEECH_SEQ2SEQ_ONNX_MODEL_DOCSTRING = r"""
             The tuple is of length `config.n_layers` with each tuple having 2 tensors of shape
             `(batch_size, num_heads, decoder_sequence_length, embed_size_per_head)` and 2 additional tensors of shape
             `(batch_size, num_heads, encoder_sequence_length, embed_size_per_head)`.
+        output_hidden_states (`bool`, *optional*):
+            Whether to return the layer hidden states present in a custom ONNX export. The corresponding outputs
+            must be named `encoder_hidden_states.<layer>` and `decoder_hidden_states.<layer>`.
 """
 
 MOONSHINE_ONNX_MODEL_DOCSTRING = r"""
@@ -377,6 +380,15 @@ PIX2STRUCT_EXAMPLE = r"""
 """
 
 
+def _hidden_state_output_names(output_names: Iterable[str], prefix: str) -> list[str]:
+    indexed_names = []
+    for name in output_names:
+        parent, _, index = name.rpartition(".")
+        if parent == prefix and index.isdecimal():
+            indexed_names.append((int(index), name))
+    return [name for _, name in sorted(indexed_names)]
+
+
 class ORTEncoder(ORTSessionMixin):
     """Encoder of an encoder-decoder model for ONNX Runtime inference."""
 
@@ -433,7 +445,11 @@ class ORTEncoderForSpeech(ORTEncoder):
 
     @add_start_docstrings_to_model_forward(SPEECH_ENCODER_INPUTS_DOCSTRING)
     def forward(
-        self, input_features: torch.FloatTensor, attention_mask: torch.LongTensor, **kwargs
+        self,
+        input_features: torch.FloatTensor,
+        attention_mask: torch.LongTensor,
+        output_hidden_states: bool = False,
+        **kwargs,
     ) -> BaseModelOutput:
         use_torch = isinstance(input_features, torch.Tensor)
         self.raise_on_numpy_input_io_binding(use_torch)
@@ -442,6 +458,9 @@ class ORTEncoderForSpeech(ORTEncoder):
             "input_features": input_features,
             "attention_mask": attention_mask,
         }
+        hidden_state_names = (
+            _hidden_state_output_names(self.output_names, "encoder_hidden_states") if output_hidden_states else []
+        )
 
         if self.use_io_binding:
             output_shapes, output_buffers = self._prepare_io_binding(model_inputs)
@@ -454,14 +473,16 @@ class ORTEncoderForSpeech(ORTEncoder):
                 self._io_binding.synchronize_outputs()
 
             last_hidden_state = output_buffers["last_hidden_state"].view(output_shapes["last_hidden_state"])
+            hidden_states = tuple(output_buffers[name].view(output_shapes[name]) for name in hidden_state_names)
         else:
             onnx_inputs = self._prepare_onnx_inputs(use_torch, model_inputs)
             onnx_outputs = self.session.run(None, onnx_inputs)
             model_outputs = self._prepare_onnx_outputs(use_torch, onnx_outputs)
 
             last_hidden_state = model_outputs["last_hidden_state"]
+            hidden_states = tuple(model_outputs[name] for name in hidden_state_names)
 
-        return BaseModelOutput(last_hidden_state=last_hidden_state)
+        return BaseModelOutput(last_hidden_state=last_hidden_state, hidden_states=hidden_states or None)
 
 
 class ORTEncoderForMoonshine(ORTEncoder):
@@ -631,6 +652,7 @@ class ORTDecoderForSeq2Seq(ORTSessionMixin):
         past_key_values: tuple[tuple[torch.FloatTensor]] | None = None,
         cache_position: torch.Tensor | None = None,
         use_cache: bool | None = None,
+        output_hidden_states: bool = False,
     ) -> Seq2SeqLMOutput:
         use_torch = isinstance(input_ids, torch.Tensor)
         self.raise_on_numpy_input_io_binding(use_torch)
@@ -698,6 +720,10 @@ class ORTDecoderForSeq2Seq(ORTSessionMixin):
             # we don't bind the cross-attention key/values if they are already provided/computed
             outputs_to_not_bind.update(self.cross_attention_output_names)
 
+        hidden_state_names = (
+            _hidden_state_output_names(self.output_names, "decoder_hidden_states") if output_hidden_states else []
+        )
+
         if self.use_io_binding:
             output_shapes, output_buffers = self._prepare_io_binding(
                 model_inputs, outputs_to_not_bind=outputs_to_not_bind, known_output_shapes=known_output_shapes
@@ -711,6 +737,7 @@ class ORTDecoderForSeq2Seq(ORTSessionMixin):
                 self._io_binding.synchronize_outputs()
 
             logits = output_buffers.pop("logits").view(output_shapes["logits"])
+            hidden_states = tuple(output_buffers[name].view(output_shapes[name]) for name in hidden_state_names)
 
             if use_cache:
                 self_attention_key_values = tuple(
@@ -727,6 +754,7 @@ class ORTDecoderForSeq2Seq(ORTSessionMixin):
             model_outputs = self._prepare_onnx_outputs(use_torch, onnx_outputs)
 
             logits = model_outputs.pop("logits")
+            hidden_states = tuple(model_outputs[name] for name in hidden_state_names)
 
             if use_cache:
                 self_attention_key_values = tuple(model_outputs.pop(name) for name in self.self_attention_output_names)
@@ -744,7 +772,9 @@ class ORTDecoderForSeq2Seq(ORTSessionMixin):
         else:
             past_key_values = None
 
-        return Seq2SeqLMOutput(logits=logits, past_key_values=past_key_values)
+        return Seq2SeqLMOutput(
+            logits=logits, past_key_values=past_key_values, decoder_hidden_states=hidden_states or None
+        )
 
 
 class ORTModelForConditionalGeneration(ORTParentMixin, ORTModel, GenerationMixin):
@@ -1327,9 +1357,14 @@ class ORTModelForSpeechSeq2Seq(ORTModelForConditionalGeneration):
         past_key_values: tuple[tuple[torch.Tensor]] | None = None,
         cache_position: torch.Tensor | None = None,
         use_cache: bool | None = None,
+        output_hidden_states: bool | None = None,
         **kwargs,
     ) -> Seq2SeqLMOutput:
         use_cache = use_cache if use_cache is not None else self.config.use_cache
+        output_hidden_states = (
+            output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
+        )
+        hidden_state_kwargs = {"output_hidden_states": True} if output_hidden_states else {}
 
         if use_cache and not self.can_use_cache:
             raise ValueError(
@@ -1340,7 +1375,9 @@ class ORTModelForSpeechSeq2Seq(ORTModelForConditionalGeneration):
             )
 
         if encoder_outputs is None:
-            encoder_outputs = self.encoder(input_features=input_features, attention_mask=attention_mask)
+            encoder_outputs = self.encoder(
+                input_features=input_features, attention_mask=attention_mask, **hidden_state_kwargs
+            )
 
         decoder = (
             self.decoder_with_past
@@ -1355,12 +1392,17 @@ class ORTModelForSpeechSeq2Seq(ORTModelForConditionalGeneration):
             past_key_values=past_key_values,
             cache_position=cache_position,
             use_cache=use_cache,
+            **hidden_state_kwargs,
         )
 
         return Seq2SeqLMOutput(
             logits=decoder_outputs.logits,
             past_key_values=decoder_outputs.past_key_values,
             encoder_last_hidden_state=encoder_outputs.last_hidden_state,
+            encoder_hidden_states=getattr(encoder_outputs, "hidden_states", None) if output_hidden_states else None,
+            decoder_hidden_states=getattr(decoder_outputs, "decoder_hidden_states", None)
+            if output_hidden_states
+            else None,
         )
 
 

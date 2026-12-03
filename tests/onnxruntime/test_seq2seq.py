@@ -14,6 +14,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -32,6 +33,8 @@ from transformers import (
     AutoTokenizer,
     GenerationConfig,
     PretrainedConfig,
+    WhisperConfig,
+    WhisperForConditionalGeneration,
     set_seed,
 )
 
@@ -44,7 +47,9 @@ except ImportError:
 from transformers.cache_utils import Cache
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES
 
-from optimum.exporters.onnx.model_configs import MoonshineOnnxConfig
+from optimum.exporters.onnx import main_export
+from optimum.exporters.onnx.base import ConfigBehavior
+from optimum.exporters.onnx.model_configs import MoonshineOnnxConfig, WhisperOnnxConfig
 from optimum.exporters.tasks import TasksManager
 from optimum.onnx.utils import has_onnx_input
 from optimum.onnxruntime import (
@@ -906,6 +911,108 @@ class ORTModelForSeq2SeqLMIntegrationTest(ORTSeq2SeqTestMixin):
         set_seed(SEED)
         onnx_outputs = onnx_model.generate(**inputs, **self.GEN_KWARGS, use_cache=use_cache)
         torch.testing.assert_close(outputs, onnx_outputs)
+
+
+class WhisperHiddenStatesOnnxConfig(WhisperOnnxConfig):
+    @property
+    def outputs(self):
+        outputs = super().outputs
+        if self._behavior is ConfigBehavior.ENCODER:
+            for layer in range(self._config.encoder_layers + 1):
+                outputs[f"encoder_hidden_states.{layer}"] = {0: "batch_size"}
+        elif self._behavior is ConfigBehavior.DECODER:
+            for layer in range(self._config.decoder_layers + 1):
+                outputs[f"decoder_hidden_states.{layer}"] = {0: "batch_size", 1: "decoder_sequence_length"}
+        return outputs
+
+    @property
+    def torch_to_onnx_output_map(self):
+        if self._behavior is ConfigBehavior.ENCODER:
+            return {"hidden_states": "encoder_hidden_states"}
+        return super().torch_to_onnx_output_map
+
+
+class ORTWhisperHiddenStatesTest(unittest.TestCase):
+    def test_whisper_exported_hidden_states(self):
+        config = WhisperConfig(
+            vocab_size=24,
+            num_mel_bins=8,
+            d_model=16,
+            encoder_layers=2,
+            decoder_layers=2,
+            encoder_attention_heads=2,
+            decoder_attention_heads=2,
+            encoder_ffn_dim=32,
+            decoder_ffn_dim=32,
+            max_source_positions=16,
+            max_target_positions=32,
+            bos_token_id=1,
+            decoder_start_token_id=1,
+            eos_token_id=2,
+            pad_token_id=0,
+            begin_suppress_tokens=None,
+        )
+        set_seed(SEED)
+        model = WhisperForConditionalGeneration(config).eval()
+        onnx_config = WhisperHiddenStatesOnnxConfig(config, task="automatic-speech-recognition")
+        features = torch.linspace(-0.1, 0.2, 256).reshape(1, 8, 32)
+        generation_kwargs = {
+            "input_features": features,
+            "attention_mask": torch.ones((1, 32), dtype=torch.long),
+            "max_new_tokens": 4,
+            "min_new_tokens": 4,
+            "return_dict_in_generate": True,
+        }
+        session_options = SessionOptions()
+        session_options.intra_op_num_threads = 1
+        session_options.inter_op_num_threads = 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            model_path = Path(directory) / "torch"
+            onnx_path = Path(directory) / "onnx"
+            model.save_pretrained(model_path)
+            main_export(
+                str(model_path),
+                onnx_path,
+                task="automatic-speech-recognition-with-past",
+                local_files_only=True,
+                library_name="transformers",
+                no_post_process=True,
+                model_kwargs={"output_hidden_states": True},
+                feature_size=config.num_mel_bins,
+                nb_max_frames=config.max_source_positions * 2,
+                custom_onnx_configs={
+                    "encoder_model": onnx_config.with_behavior("encoder"),
+                    "decoder_model": onnx_config.with_behavior("decoder", use_past=True),
+                    "decoder_with_past_model": onnx_config.with_behavior(
+                        "decoder", use_past=True, use_past_in_inputs=True
+                    ),
+                },
+            )
+            expected = model.generate(**generation_kwargs, output_hidden_states=True)
+            self.assertEqual(len(expected.decoder_hidden_states), 4)
+            for use_io_binding in (False, True):
+                with self.subTest(use_io_binding=use_io_binding):
+                    ort_model = ORTModelForSpeechSeq2Seq.from_pretrained(
+                        onnx_path,
+                        local_files_only=True,
+                        provider="CPUExecutionProvider",
+                        use_io_binding=use_io_binding,
+                        session_options=session_options,
+                    )
+                    actual = ort_model.generate(**generation_kwargs, output_hidden_states=True)
+                    torch.testing.assert_close(actual.sequences, expected.sequences)
+                    torch.testing.assert_close(
+                        actual.encoder_hidden_states, expected.encoder_hidden_states, atol=1e-5, rtol=1e-4
+                    )
+                    torch.testing.assert_close(
+                        actual.decoder_hidden_states, expected.decoder_hidden_states, atol=1e-5, rtol=1e-4
+                    )
+
+                    default = ort_model.generate(**generation_kwargs)
+                    torch.testing.assert_close(default.sequences, expected.sequences)
+                    self.assertIsNone(default.encoder_hidden_states)
+                    self.assertIsNone(default.decoder_hidden_states)
 
 
 class ORTModelForSpeechSeq2SeqIntegrationTest(ORTSeq2SeqTestMixin):
