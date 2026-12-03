@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from transformers import AutoModelForCausalLM, GenerationConfig
+from transformers.cache_utils import DynamicCache
 from transformers.file_utils import add_end_docstrings, add_start_docstrings_to_model_forward
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -54,6 +55,9 @@ if is_transformers_version(">=", "4.25.0"):
     from transformers.generation import GenerationMixin
 else:
     from transformers.generation_utils import GenerationMixin  # type: ignore
+
+if is_transformers_version(">=", "4.57.0"):
+    from transformers.generation.configuration_utils import GenerationMode
 
 
 logger = logging.getLogger(__name__)
@@ -263,7 +267,7 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
         self,
         input_ids: torch.LongTensor,
         attention_mask: torch.LongTensor | None = None,
-        past_key_values: tuple[tuple[torch.Tensor]] | None = None,
+        past_key_values: DynamicCache | tuple[tuple[torch.Tensor]] | None = None,
         position_ids: torch.LongTensor | None = None,
         use_cache: bool | None = None,
         **kwargs,
@@ -271,6 +275,12 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
         use_torch = isinstance(input_ids, torch.Tensor)
         self.raise_on_numpy_input_io_binding(use_torch)
         use_cache = use_cache if use_cache is not None else self.config.use_cache
+        uses_dynamic_cache = isinstance(past_key_values, DynamicCache)
+        if uses_dynamic_cache:
+            if not use_torch:
+                raise ValueError("DynamicCache requires PyTorch inputs.")
+            # The ONNX decoder consumes individual tensors. An empty cache is the first decode step.
+            past_key_values = past_key_values.to_legacy_cache() if past_key_values.get_seq_length() else None
 
         if use_cache and not self.can_use_cache:
             raise ValueError(
@@ -424,6 +434,8 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
             else:
                 # `n_layers` tuples of key and value tensors
                 past_key_values = tuple(past_key_values[i : i + 2] for i in range(0, len(past_key_values), 2))
+            if uses_dynamic_cache:
+                past_key_values = DynamicCache.from_legacy_cache(past_key_values)
         else:
             past_key_values = None
 
@@ -762,5 +774,19 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
         self.config.save_pretrained(save_directory)
         self.generation_config.save_pretrained(save_directory)
 
-    def _prepare_cache_for_generation(self, *args, **kwargs):
-        return
+    def _prepare_cache_for_generation(self, generation_config, model_kwargs, *args, **kwargs):
+        if is_transformers_version("<", "4.54.0"):
+            return
+
+        # Transformers 4.57 passes the generation mode where earlier versions passed the assistant model.
+        mode_or_assistant = args[0] if args else None
+        if is_transformers_version(">=", "4.57.0"):
+            generation_mode = kwargs.get("generation_mode", mode_or_assistant)
+            assisted = generation_mode == GenerationMode.ASSISTED_GENERATION
+        else:
+            assistant_model = kwargs.get("assistant_model", mode_or_assistant)
+            assisted = assistant_model is not None
+
+        if assisted or generation_config.is_assistant:
+            # Assisted generation rolls the cache back after rejecting tokens, including on the assistant.
+            super()._prepare_cache_for_generation(generation_config, model_kwargs, *args, **kwargs)
