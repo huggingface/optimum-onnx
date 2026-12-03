@@ -241,6 +241,25 @@ For more information, check the `optimum.onnxruntime` documentation [page on thi
 
 Models exported through `optimum-cli export onnx` can be used directly in [`~onnxruntime.ORTModel`]. This is especially useful for encoder-decoder models, where in this case the export will split the encoder and decoder into two `.onnx` files, as the encoder is usually only run once while the decoder may be run several times in autogenerative tasks.
 
+### Quantizing weights after export
+
+The `--dtype` export option selects floating-point precision (`fp32`, `fp16`, or `bf16`). To quantize constant
+`MatMul` weights to INT4, first export a floating-point graph. Then run
+[ONNX Runtime's block-wise quantizer](https://onnxruntime.ai/docs/performance/model-optimizations/quantization.html#quantize-to-int4uint4).
+Run the command in your Optimum ONNX export environment with ONNX Runtime 1.32. In a separate Python environment,
+the quantizer also requires `onnx` and `onnx-ir`.
+
+```bash
+python -m onnxruntime.quantization.matmul_nbits_quantizer \
+  --input_model model.onnx \
+  --output_model model-int4.onnx \
+  --bits 4 --block_size 32
+```
+
+Run the command on each exported graph you want to quantize. Keep any generated external data file beside its ONNX file.
+The output uses `MatMulNBits` for eligible operations, so check that your execution provider supports this operator.
+For dynamic INT8 quantization, see the [ONNX Runtime quantization guide](/onnxruntime/usage_guides/quantization).
+
 ### Exporting a model using past keys/values in the decoder
 
 When exporting a decoder model used for generation, it can be useful to encapsulate in the exported ONNX the [reuse of past keys and values](https://discuss.huggingface.co/t/what-is-the-purpose-of-use-cache-in-decoder/958/2). This allows to avoid recomputing the same intermediate activations during the generation.
