@@ -1248,16 +1248,11 @@ def qwen3_moe_forward_patched(self, hidden_states: torch.Tensor) -> torch.Tensor
         (batch_size * sequence_length, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
     )
 
-    # One hot encode the selected experts to create an expert mask
-    # this will be used to easily index which expert is going to be sollicitated
-    expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=self.num_experts).permute(2, 1, 0)
-
-    # TODO: we loop over all possible experts instead of hit ones to avoid issues in graph execution.
-    # expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-    # Loop over all available experts in the model and perform the computation on each expert
+    # Trace every expert, including those with no tokens in the example input.
+    experts_by_slot = selected_experts.transpose(0, 1)
     for expert_idx in range(self.num_experts):
         expert_layer = self.experts[expert_idx]
-        idx, top_x = torch.where(expert_mask[expert_idx].squeeze(0))
+        idx, top_x = torch.where(experts_by_slot == expert_idx)
 
         # Index the correct hidden states and compute the expert hidden state for
         # the current expert. We need to make sure to multiply the output hidden
