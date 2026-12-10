@@ -51,31 +51,20 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
+        env:
+          TRANSFORMERS_VERSION: ${{ matrix.transformers_version }}
         run: |
           pip install --upgrade pip uv
-          uv pip install .[tests,onnxruntime]
-
-      - name: Install diffusers for transformers ${{ matrix.transformers-version }}
-        run: |
-          if [ "${{ matrix.transformers_version }}" == '4.36.*' ]; then
-            uv pip install "diffusers<0.32.0"
-          elif [ "${{ matrix.transformers_version }}" == '4.45.*' ]; then
-            uv pip install "diffusers<0.33.0"
-          else
-            uv pip install diffusers
-          fi
-
-      - name: Install transformers ${{ matrix.transformers-version }}
-        run: |
-          if [ "${{ matrix.transformers_version }}" == '4.36.*' ]; then
-            uv pip install "transformers==4.36.*" "pytest<8.0.0"
-          elif [ "${{ matrix.transformers_version }}" == '4.45.*' ]; then
-            uv pip install "transformers==4.45.*"
-          elif [ "${{ matrix.transformers_version }}" == '4.56.*' ]; then
-            uv pip install "transformers==4.56.*"
-          elif [ "${{ matrix.transformers_version }}" != 'latest' ]; then
-            uv pip install "transformers==${{ matrix.transformers_version }}"            
-          fi
+          # Resolve the matrix dependencies together so a later install
+          # cannot upgrade huggingface-hub past the Transformers constraint.
+          requirements=(".[tests,onnxruntime]")
+          case "$TRANSFORMERS_VERSION" in
+            4.36.*) requirements+=("transformers==4.36.*" "diffusers<0.32.0" "pytest<8.0.0") ;;
+            4.45.*) requirements+=("transformers==4.45.*" "diffusers<0.33.0") ;;
+            latest) requirements+=(diffusers) ;;
+            *) requirements+=("transformers==$TRANSFORMERS_VERSION" diffusers) ;;
+          esac
+          uv pip install "${requirements[@]}"
 
       - name: Test with pytest
         run: |
