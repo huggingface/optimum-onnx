@@ -153,6 +153,11 @@ def check_and_save_model(model: onnx.ModelProto, save_path: str | Path | None):
             else:
                 raise
 
+    if save_path is None:
+        if not is_under_protobuf_limit:
+            raise ValueError("A save_path is required to validate an ONNX model over the protobuf size limit.")
+        return
+
     save_path = Path(save_path).as_posix()
     external_file_name = os.path.basename(save_path) + "_data"
     external_file_path = os.path.join(os.path.dirname(save_path), external_file_name)

@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from unittest.mock import patch
 
 import numpy as np
 import onnx
@@ -88,6 +89,36 @@ class OnnxMergingTestCase(TestCase):
 
             # ONNX Runtime does additional validity checks compared to onnx.checker.check_model
             InferenceSession(merged_path, providers=["CPUExecutionProvider"])
+
+
+class InMemoryDecoderMergingTestCase(TestCase):
+    @staticmethod
+    def _decoder() -> onnx.ModelProto:
+        graph = onnx.helper.make_graph(
+            [onnx.helper.make_node("Identity", ["x"], ["y"])],
+            "decoder",
+            [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2])],
+            [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2])],
+        )
+        return onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 17)], ir_version=9)
+
+    def test_merge_without_save_path_returns_runnable_model(self):
+        with patch("onnx.save") as save:
+            merged = merge_decoders(self._decoder(), self._decoder())
+
+        save.assert_not_called()
+        session = InferenceSession(merged.SerializeToString(), providers=["CPUExecutionProvider"])
+        values = np.array([1.0, -2.0], dtype=np.float32)
+        for use_cache in (False, True):
+            output = session.run(None, {"x": values, "use_cache_branch": np.array([use_cache])})
+            np.testing.assert_array_equal(output[0], values)
+
+    def test_merge_without_save_path_requires_a_serializable_model(self):
+        with (
+            patch.object(onnx.checker, "MAXIMUM_PROTOBUF", 1),
+            self.assertRaisesRegex(ValueError, "save_path"),
+        ):
+            merge_decoders(self._decoder(), self._decoder())
 
 
 class OnnxToInt32Test(TestCase):
