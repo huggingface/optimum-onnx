@@ -233,6 +233,15 @@ def merge_decoders(
             f"Decoder's opset is {decoder_opset}, but decoder with past's opset is {decoder_with_past_opset}. Make sure having the same opset before merging."
         )
 
+    # Functions belong to the model, while the merged branches only carry their graphs.
+    functions = {}
+    for model in (decoder, decoder_with_past):
+        for function in model.functions:
+            key = (function.domain, function.name, getattr(function, "overload", ""))
+            if key in functions and functions[key] != function:
+                raise ValueError(f"Conflicting local function definitions for {function.domain}::{function.name}.")
+            functions[key] = function
+
     _unify_onnx_outputs(decoder, decoder_with_past, strict=strict)
     all_inputs = _get_all_inputs([decoder, decoder_with_past])
 
@@ -299,7 +308,11 @@ def merge_decoders(
 
     # TODO: update IR version in the future.
     merged_model = onnx.helper.make_model_gen_version(
-        merged_graph, producer_name=producer_name, opset_imports=opset_imports, ir_version=9
+        merged_graph,
+        producer_name=producer_name,
+        opset_imports=opset_imports,
+        functions=list(functions.values()),
+        ir_version=9,
     )
 
     check_and_save_model(merged_model, save_path=save_path)
