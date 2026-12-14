@@ -73,6 +73,54 @@ class OnnxMergingTestCase(TestCase):
         "optimum-internal-testing/tiny-random-whisper": "automatic-speech-recognition-with-past",
     }
 
+    @staticmethod
+    def _decoder_with_local_function(function_name: str, operator: str) -> onnx.ModelProto:
+        domain = "test.decoder"
+        onnx_opset = onnx.helper.make_opsetid("", 17)
+        graph = onnx.helper.make_graph(
+            [onnx.helper.make_node(function_name, ["x"], ["y"], domain=domain)],
+            "decoder",
+            [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [2])],
+            [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [2])],
+        )
+        function = onnx.helper.make_function(
+            domain,
+            function_name,
+            ["x"],
+            ["y"],
+            [onnx.helper.make_node(operator, ["x"], ["y"])],
+            [onnx_opset],
+        )
+        return onnx.helper.make_model(
+            graph,
+            opset_imports=[onnx_opset, onnx.helper.make_opsetid(domain, 1)],
+            functions=[function],
+            ir_version=9,
+        )
+
+    @parameterized.expand([("distinct", "Negate", "Neg", [2, -3], 2), ("shared", "Activation", "Relu", [0, 3], 1)])
+    def test_merge_decoders_with_local_functions(self, _, name, operator, expected, function_count):
+        decoder = self._decoder_with_local_function("Activation", "Relu")
+        decoder_with_past = self._decoder_with_local_function(name, operator)
+        with TemporaryDirectory() as tmpdir:
+            merged = merge_decoders(decoder, decoder_with_past, save_path=Path(tmpdir, "merged.onnx"))
+
+        assert len(merged.functions) == function_count
+        session = InferenceSession(merged.SerializeToString(), providers=["CPUExecutionProvider"])
+        inputs = {"x": np.array([-2, 3], dtype=np.float32)}
+        for use_cache, expected_output in [(False, [0, 3]), (True, expected)]:
+            output = session.run(None, {**inputs, "use_cache_branch": np.array([use_cache])})
+            np.testing.assert_array_equal(output[0], expected_output)
+
+    def test_merge_decoders_rejects_conflicting_local_functions(self):
+        decoder = self._decoder_with_local_function("Activation", "Relu")
+        decoder_with_past = self._decoder_with_local_function("Activation", "Neg")
+        with (
+            TemporaryDirectory() as tmpdir,
+            self.assertRaisesRegex(ValueError, r"Conflicting local function.*test.decoder.*Activation"),
+        ):
+            merge_decoders(decoder, decoder_with_past, save_path=Path(tmpdir, "merged.onnx"))
+
     @parameterized.expand(SUPPORTED_ARCHITECTURES_WITH_MODEL_ID.items())
     def test_merge_decoders(self, *args):
         model_id, task = args
