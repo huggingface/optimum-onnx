@@ -26,7 +26,7 @@ from packaging.version import Version, parse
 from transformers import AutoConfig
 
 from onnxruntime import __version__ as ort_version
-from onnxruntime.quantization import CalibrationDataReader, QuantFormat, QuantizationMode, QuantType
+from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantizationMode, QuantType
 from onnxruntime.quantization.onnx_quantizer import ONNXQuantizer
 from onnxruntime.quantization.qdq_quantizer import QDQQuantizer
 from optimum.onnxruntime import ORTQuantizableOperator
@@ -107,6 +107,7 @@ class ORTQuantizer(OptimumQuantizer):
                     "having to specify the configuration explicitly."
                 )
         self._calibrator = None
+        self._calibration_settings = None
 
     @classmethod
     def from_pretrained(
@@ -197,6 +198,9 @@ class ORTQuantizer(OptimumQuantizer):
             f")"
         )
 
+        # A full fit starts a new calibration even when the settings are unchanged.
+        self._calibrator = None
+        self._calibration_settings = None
         self.partial_fit(
             dataset,
             calibration_config,
@@ -220,7 +224,10 @@ class ORTQuantizer(OptimumQuantizer):
         use_gpu: bool = False,
         force_symmetric_range: bool = False,
     ):
-        """Performs the calibration step and collects the quantization ranges without computing them.
+        """Accumulates calibration statistics across dataset shards with the same calibration settings.
+
+        Changing the calibration settings starts a new collection. Call `fit` to start over with the same settings.
+        If collection fails, restart from the first shard because the calibrator may contain partial statistics.
 
         Args:
             dataset (`Dataset`):
@@ -240,23 +247,48 @@ class ORTQuantizer(OptimumQuantizer):
             force_symmetric_range (`bool`, defaults to `False`):
                 Whether to make the quantization ranges symmetric.
         """
-        # If no calibrator, then create one
-        if calibration_config.method is not None:
+        reader = ORTCalibrationDataReader(dataset, batch_size)
+        # Dataset metadata and reader batch sizes can differ between shards.
+        settings = (
+            self.onnx_model_path,
+            calibration_config.method,
+            calibration_config.num_bins,
+            calibration_config.num_quantized_bins,
+            calibration_config.percentile,
+            calibration_config.moving_average,
+            calibration_config.averaging_constant,
+            tuple(operators_to_quantize or ()),
+            os.fspath(onnx_augmented_model_name),
+            use_external_data_format,
+            use_gpu,
+            force_symmetric_range,
+        )
+        calibrator = self._calibrator if settings == self._calibration_settings else None
+        # ORT mutates the calibrator while reading a shard. Only retain it after a complete collection.
+        self._calibrator = None
+        self._calibration_settings = None
+        if calibrator is None:
             LOGGER.info(f"Creating calibrator: {calibration_config.method}({calibration_config})")
-            self._calibrator = calibration_config.create_calibrator(
+            calibrator = calibration_config.create_calibrator(
                 onnx_model_path=self.onnx_model_path.as_posix(),
                 use_external_data_format=use_external_data_format,
                 augmented_model_name=onnx_augmented_model_name,
                 operators_to_quantize=operators_to_quantize,
                 force_symmetric_range=force_symmetric_range,
             )
-
-        if use_gpu:
-            self._calibrator.set_execution_providers(execution_providers=["CUDAExecutionProvider"])
+            if use_gpu:
+                calibrator.set_execution_providers(execution_providers=["CUDAExecutionProvider"])
+        elif calibration_config.method == CalibrationMethod.MinMax and parse(ort_version) < Version("1.19.0"):
+            # ORT 1.18 tries to merge TensorsData as dictionaries on the second collect_data call.
+            raise NotImplementedError(
+                "MinMax calibration across shards requires onnxruntime >= 1.19.0. "
+                "Use fit with the full dataset on earlier versions."
+            )
 
         LOGGER.info("Collecting tensors statistics...")
-        reader = ORTCalibrationDataReader(dataset, batch_size)
-        self._calibrator.collect_data(reader)
+        calibrator.collect_data(reader)
+        self._calibrator = calibrator
+        self._calibration_settings = settings
 
     def compute_ranges(self) -> dict[str, tuple[float, float]]:
         """Computes the quantization ranges.
