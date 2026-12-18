@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import gc
+import json
 import os
 import subprocess
 import tempfile
@@ -19,12 +20,14 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime
 import pytest
 import requests
 import torch
 from huggingface_hub import HfApi
 from huggingface_hub.constants import default_cache_path
+from onnx import TensorProto, helper
 from parameterized import parameterized
 from PIL import Image
 from testing_utils import MODEL_NAMES, SEED, ORTModelTestMixin, select_architecture_transformer_version
@@ -47,9 +50,15 @@ from transformers import (
     AutoModelForZeroShotImageClassification,
     AutoProcessor,
     AutoTokenizer,
+    MCTCTConfig,
+    MCTCTFeatureExtractor,
     PretrainedConfig,
+    Wav2Vec2Config,
+    Wav2Vec2CTCTokenizer,
+    Wav2Vec2FeatureExtractor,
     set_seed,
 )
+from transformers import pipeline as transformers_pipeline
 from transformers.modeling_outputs import BaseModelOutput, ImageSuperResolutionOutput
 from transformers.models.swin2sr.configuration_swin2sr import Swin2SRConfig
 from transformers.onnx.utils import get_preprocessor
@@ -2407,6 +2416,43 @@ class ORTModelForAudioClassificationIntegrationTest(ORTModelTestMixin):
         torch.testing.assert_close(onnx_outputs.logits, io_outputs.logits, atol=self.ATOL, rtol=self.RTOL)
 
         gc.collect()
+
+
+@pytest.mark.parametrize(
+    ("config_class", "extractor_class", "input_name", "input_shape"),
+    [
+        (Wav2Vec2Config, Wav2Vec2FeatureExtractor, "input_values", [1, 16000]),
+        (MCTCTConfig, MCTCTFeatureExtractor, "input_features", [1, None, 80]),
+    ],
+)
+def test_ctc_main_input_name(tmp_path, config_class, extractor_class, input_name, input_shape):
+    vocab = tmp_path / "vocab.json"
+    vocab.write_text(json.dumps({"<pad>": 0, "a": 1, "<unk>": 2, "|": 3}), encoding="utf-8")
+    tokenizer = Wav2Vec2CTCTokenizer(str(vocab))
+    logits = helper.make_tensor("ctc_logits", TensorProto.FLOAT, [1, 2, 4], [0.0, 1.0, 0.0, 0.0] * 2)
+    graph = helper.make_graph(
+        [helper.make_node("Constant", [], ["logits"], value=logits)],
+        "ctc",
+        [helper.make_tensor_value_info(input_name, TensorProto.FLOAT, input_shape)],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 2, 4])],
+    )
+    model_path = tmp_path / "model.onnx"
+    onnx.save(helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 14)]), model_path)
+    session = onnxruntime.InferenceSession(str(model_path), providers=["CPUExecutionProvider"])
+    model = ORTModelForCTC(config=config_class(vocab_size=4), session=session, use_io_binding=False)
+    extractor = extractor_class()
+    audio = np.random.default_rng(0).standard_normal(16000, dtype=np.float32)
+
+    if input_name == "input_features":
+        # Older Transformers ASR pipelines only accept input_values for CTC.
+        assert model.main_input_name == input_name
+        features = extractor(audio, return_tensors="pt", sampling_rate=extractor.sampling_rate)
+        assert tokenizer.batch_decode(model(**features).logits.argmax(dim=-1)) == ["a"]
+    else:
+        transcribe = transformers_pipeline(
+            "automatic-speech-recognition", model=model, tokenizer=tokenizer, feature_extractor=extractor
+        )
+        assert transcribe(audio) == {"text": "a"}
 
 
 class ORTModelForCTCIntegrationTest(ORTModelTestMixin):
