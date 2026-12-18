@@ -18,12 +18,16 @@ import unittest
 from functools import partial
 from pathlib import Path
 
+import numpy as np
+import onnx
+import pytest
+from onnx import TensorProto, helper
 from onnx import load as onnx_load
 from onnxruntime import __version__ as ort_version
-from onnxruntime.quantization import QuantFormat, QuantizationMode, QuantType
+from onnxruntime.quantization import CalibrationMethod, QuantFormat, QuantizationMode, QuantType
 from packaging.version import Version, parse
 from parameterized import parameterized
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, PretrainedConfig
 
 from optimum.onnxruntime import (
     AutoCalibrationConfig,
@@ -36,6 +40,7 @@ from optimum.onnxruntime import (
     ORTQuantizer,
     QuantizationConfig,
 )
+from optimum.onnxruntime.configuration import CalibrationConfig
 from optimum.utils.testing_utils import grid_parameters
 
 
@@ -175,6 +180,72 @@ class ORTDynamicQuantizationTest(unittest.TestCase):
                     num_quantized_matmul += 1
             self.assertEqual(expected_quantized_matmuls, num_quantized_matmul)
             gc.collect()
+
+
+@pytest.fixture
+def matmul_calibration(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", ["x", "weight"], ["y"])],
+        "calibration",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [None, 1])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [None, 1])],
+        initializer=[helper.make_tensor("weight", TensorProto.FLOAT, [1, 1], [2.0])],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    onnx.save(model, "model.onnx")
+    quantizer = ORTQuantizer(Path("model.onnx"), config=PretrainedConfig())
+    config = CalibrationConfig("test", "default", "train", 2, CalibrationMethod.MinMax)
+    return quantizer, config
+
+
+def test_partial_fit_accumulates_calibration_shards(matmul_calibration):
+    quantizer, config = matmul_calibration
+    first, second = [{"x": [-10.0]}], [{"x": [3.0]}]
+    quantizer.partial_fit(first, config)
+    if parse(ort_version) < Version("1.19.0"):
+        with pytest.raises(NotImplementedError, match="onnxruntime >= 1.19.0"):
+            quantizer.partial_fit(second, config)
+        return
+
+    quantizer.partial_fit(second, config)
+    ranges = quantizer.compute_ranges()
+    np.testing.assert_array_equal(ranges["x"].range_value, [[-10.0], [3.0]])
+    np.testing.assert_array_equal(ranges["y"].range_value, [[-20.0], [6.0]])
+
+    # A standalone fit must start a fresh calibration.
+    fresh = quantizer.fit(second, config)
+    np.testing.assert_array_equal(fresh["y"].range_value, [[6.0], [6.0]])
+
+    quantizer.partial_fit([{"x": [-1.0]}], config, force_symmetric_range=True)
+    np.testing.assert_array_equal(quantizer.compute_ranges()["y"].range_value, [[-2.0], [2.0]])
+
+
+def test_partial_fit_rejects_invalid_reader_before_calibration(matmul_calibration):
+    quantizer, config = matmul_calibration
+    shard = [{"x": [2.0]}]
+    with pytest.raises(ValueError, match="batch_size"):
+        quantizer.partial_fit(shard, config, batch_size=0)
+    with pytest.raises(ValueError, match="Calibrator is None"):
+        quantizer.compute_ranges()
+
+    quantizer.partial_fit(shard, config)
+    np.testing.assert_array_equal(quantizer.compute_ranges()["x"].range_value, [[2.0], [2.0]])
+
+
+def test_partial_fit_discards_incomplete_collection(matmul_calibration):
+    quantizer, config = matmul_calibration
+    if parse(ort_version) >= Version("1.19.0"):
+        quantizer.partial_fit([{"x": [3.0]}], config)
+
+    # ORT has already processed the first sample when the second one fails.
+    with pytest.raises(ValueError, match="Required inputs"):
+        quantizer.partial_fit([{"x": [-999.0]}, {"wrong_input": [1.0]}], config)
+    with pytest.raises(ValueError, match="Calibrator is None"):
+        quantizer.compute_ranges()
+
+    quantizer.partial_fit([{"x": [2.0]}], config)
+    np.testing.assert_array_equal(quantizer.compute_ranges()["x"].range_value, [[2.0], [2.0]])
 
 
 class ORTStaticQuantizationTest(unittest.TestCase):
