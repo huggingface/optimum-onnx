@@ -1680,6 +1680,10 @@ class ORTModelForCTC(ORTModel):
     auto_model_class = AutoModelForCTC
     _library_name: str | None = "transformers"
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.main_input_name = "input_features" if self.config.model_type == "mctct" else "input_values"
+
     @add_start_docstrings_to_model_forward(
         ONNX_AUDIO_INPUTS_DOCSTRING.format("batch_size, sequence_length")
         + CTC_EXAMPLE.format(
@@ -1696,13 +1700,12 @@ class ORTModelForCTC(ORTModel):
         return_dict: bool = True,
         **kwargs,
     ):
-        if self.config.model_type == "mctct":
+        input_name = self.main_input_name
+        if input_name == "input_features":
             assert input_features is not None, "input_features must be provided for this model"
-            input_name = "input_features"
             model_input = input_features
         else:
             assert input_values is not None, "input_values must be provided for this model"
-            input_name = "input_values"
             model_input = input_values
 
         self._warn_on_unhandled_inputs(kwargs)
