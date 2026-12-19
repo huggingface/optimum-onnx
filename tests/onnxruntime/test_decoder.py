@@ -15,9 +15,13 @@ import os
 import tempfile
 import unittest
 from typing import Optional
+from unittest.mock import patch
 
+import numpy as np
+import onnx
 import torch
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
+from onnx import TensorProto, helper
 from onnxruntime import InferenceSession, SessionOptions
 from parameterized import parameterized
 from testing_utils import MODEL_NAMES, SEED, ORTModelTestMixin
@@ -75,6 +79,56 @@ if is_transformers_version(">=", "4.55"):
 
 
 logger = get_logger(__name__)
+
+
+def test_forward_skips_unused_cache_outputs_without_io_binding(tmp_path):
+    def cache(name):
+        return helper.make_tensor_value_info(name, TensorProto.FLOAT, [1, 1, None, 2])
+
+    # Put logits between the cache outputs so fetching by position would select the wrong tensor.
+    graph = helper.make_graph(
+        [
+            helper.make_node("Gather", ["embedding", "input_ids"], ["logits"]),
+            helper.make_node("Unsqueeze", ["logits", "axes"], ["step"]),
+            helper.make_node("Concat", ["past_key_values.0.key", "step"], ["present.0.key"], axis=2),
+            helper.make_node("Concat", ["past_key_values.0.value", "step"], ["present.0.value"], axis=2),
+        ],
+        "decoder",
+        [
+            helper.make_tensor_value_info("input_ids", TensorProto.INT64, [1, None]),
+            cache("past_key_values.0.key"),
+            cache("past_key_values.0.value"),
+        ],
+        [
+            cache("present.0.key"),
+            helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, None, 2]),
+            cache("present.0.value"),
+        ],
+        initializer=[
+            helper.make_tensor("embedding", TensorProto.FLOAT, [2, 2], [1, 0, 0, 1]),
+            helper.make_tensor("axes", TensorProto.INT64, [1], [1]),
+        ],
+    )
+    path = tmp_path / "decoder.onnx"
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9), path)
+    session = InferenceSession(str(path), providers=["CPUExecutionProvider"])
+    config = PretrainedConfig(hidden_size=2, num_attention_heads=1, use_cache=True)
+    model = ORTModelForCausalLM(config=config, session=session, use_io_binding=False)
+    input_ids = torch.tensor([[1, 0]])
+
+    cached = model(input_ids, use_cache=True)
+    assert cached.past_key_values[0][0].shape == (1, 1, 2, 2)
+    with patch.object(session, "run", wraps=session.run) as run:
+        uncached = model(input_ids, use_cache=False)
+    assert run.call_args.args[0] == ["logits"]
+    assert uncached.past_key_values is None
+    torch.testing.assert_close(uncached.logits, cached.logits)
+
+    # An existing prefix may still be consumed without returning an updated cache.
+    past = tuple(tuple(tensor.numpy() for tensor in layer) for layer in cached.past_key_values)
+    result = model(input_ids.numpy(), past_key_values=past, use_cache=False)
+    assert isinstance(result.logits, np.ndarray)
+    np.testing.assert_array_equal(result.logits, cached.logits.numpy())
 
 
 class ORTModelForCausalLMIntegrationTest(ORTModelTestMixin):

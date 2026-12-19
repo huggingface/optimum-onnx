@@ -409,13 +409,16 @@ class ORTModelForCausalLM(ORTModel, GenerationMixin):
                 )
         else:
             onnx_inputs = self._prepare_onnx_inputs(use_torch, model_inputs)
-            onnx_outputs = self.session.run(None, onnx_inputs)
-            model_outputs = self._prepare_onnx_outputs(use_torch, onnx_outputs)
-
-            logits = model_outputs.pop("logits")
-
             if use_cache:
+                onnx_outputs = self.session.run(None, onnx_inputs)
+                model_outputs = self._prepare_onnx_outputs(use_torch, onnx_outputs)
+                logits = model_outputs.pop("logits")
                 past_key_values = tuple(model_outputs.pop(name) for name in self.key_value_output_names)
+            else:
+                # Avoid fetching and transferring the full KV cache only to discard it.
+                (logits,) = self.session.run(["logits"], onnx_inputs)
+                if use_torch:
+                    logits = torch.from_numpy(logits).to(self.device)
 
         if use_cache:
             if self.old_gpt_bigcode_modeling:
