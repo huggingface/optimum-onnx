@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from pathlib import Path
@@ -310,12 +311,7 @@ class ORTSessionMixin:
 
         output_dtype = TypeHelper.ort_type_to_torch_type(self.output_dtypes[output_name])
 
-        if len(output_shape) > 0:
-            output_buffer = torch.empty(np.prod(output_shape), dtype=output_dtype, device=self.device)
-        else:
-            output_buffer = torch.tensor(0, dtype=output_dtype, device=self.device)
-
-        return output_buffer
+        return torch.empty(math.prod(output_shape), dtype=output_dtype, device=self.device)
 
     def _output_shape_inference(self, output_name: str, known_axes_values: dict[str, int]) -> list[int]:
         """Infers the shape of a given output by using the `known_axes_values` mapping.
