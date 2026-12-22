@@ -16,6 +16,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -162,6 +163,16 @@ class ORTModelIntegrationTest(unittest.TestCase):
         _ = ORTModel.from_pretrained(self.TINY_ONNX_MODEL_ID)  # caching
 
         model = ORTModel.from_pretrained(self.TINY_ONNX_MODEL_ID, local_files_only=True)
+
+        self.assertIsInstance(model.model, onnxruntime.InferenceSession)
+        self.assertIsInstance(model.config, PretrainedConfig)
+
+    def test_load_model_from_cache_with_commit_hash(self):
+        revision = HfApi().model_info(self.TINY_ONNX_MODEL_ID).sha
+        _ = ORTModel.from_pretrained(self.TINY_ONNX_MODEL_ID, revision=revision)  # caching
+
+        with unittest.mock.patch.object(HfApi, "list_repo_files", side_effect=AssertionError("the Hub was used")):
+            model = ORTModel.from_pretrained(self.TINY_ONNX_MODEL_ID, revision=revision, local_files_only=True)
 
         self.assertIsInstance(model.model, onnxruntime.InferenceSession)
         self.assertIsInstance(model.config, PretrainedConfig)

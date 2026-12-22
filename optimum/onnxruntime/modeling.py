@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from huggingface_hub import snapshot_download
 from huggingface_hub.constants import HUGGINGFACE_HUB_CACHE
 from transformers import (
     AutoConfig,
@@ -538,12 +539,9 @@ class ORTModel(ORTSessionMixin, OptimizedModel):
         _export = export
         try:
             if local_files_only and not os.path.isdir(model_id):
-                object_id = model_id.replace("/", "--")
-                cached_model_dir = os.path.join(cache_dir, f"models--{object_id}")
-                refs_file = os.path.join(os.path.join(cached_model_dir, "refs"), revision or "main")
-                with open(refs_file) as f:
-                    _revision = f.read()
-                model_id = os.path.join(cached_model_dir, "snapshots", _revision)
+                model_id = snapshot_download(
+                    model_id, revision=revision, cache_dir=cache_dir, token=token, local_files_only=True
+                )
 
             onnx_files = find_files_matching_pattern(
                 model_id,
