@@ -197,6 +197,7 @@ class ORTQuantizer(OptimumQuantizer):
             f")"
         )
 
+        self._calibrator = None
         self.partial_fit(
             dataset,
             calibration_config,
@@ -220,7 +221,10 @@ class ORTQuantizer(OptimumQuantizer):
         use_gpu: bool = False,
         force_symmetric_range: bool = False,
     ):
-        """Performs the calibration step and collects the quantization ranges without computing them.
+        """Collects calibration statistics for one batch of data or one shard of a dataset.
+
+        Call this method with the same calibration settings for each shard, then call
+        `compute_ranges`. Calling `fit` starts a fresh calibration.
 
         Args:
             dataset (`Dataset`):
@@ -240,10 +244,9 @@ class ORTQuantizer(OptimumQuantizer):
             force_symmetric_range (`bool`, defaults to `False`):
                 Whether to make the quantization ranges symmetric.
         """
-        # If no calibrator, then create one
-        if calibration_config.method is not None:
+        if self._calibrator is None:
             LOGGER.info(f"Creating calibrator: {calibration_config.method}({calibration_config})")
-            self._calibrator = calibration_config.create_calibrator(
+            calibrator = calibration_config.create_calibrator(
                 onnx_model_path=self.onnx_model_path.as_posix(),
                 use_external_data_format=use_external_data_format,
                 augmented_model_name=onnx_augmented_model_name,
@@ -251,8 +254,9 @@ class ORTQuantizer(OptimumQuantizer):
                 force_symmetric_range=force_symmetric_range,
             )
 
-        if use_gpu:
-            self._calibrator.set_execution_providers(execution_providers=["CUDAExecutionProvider"])
+            if use_gpu:
+                calibrator.set_execution_providers(execution_providers=["CUDAExecutionProvider"])
+            self._calibrator = calibrator
 
         LOGGER.info("Collecting tensors statistics...")
         reader = ORTCalibrationDataReader(dataset, batch_size)
