@@ -171,6 +171,12 @@ def parse_args_onnx(parser):
         "this is the recommended option for opset >= 18.",
     )
 
+    optional_group.add_argument(
+        "--genai-config",
+        action="store_true",
+        help="Write genai_config.json for ONNX Runtime GenAI (Llama with text-generation-with-past).",
+    )
+
     input_group = parser.add_argument_group(
         "Input shapes (if necessary, this allows to override the shapes of the input given to the ONNX exporter, that requires an example input)."
     )
@@ -291,5 +297,6 @@ class ONNXExportCommand(BaseOptimumCLICommand):
             do_constant_folding=not self.args.no_constant_folding,
             slim=self.args.slim,
             dynamo=self.args.dynamo,
+            genai_config=self.args.genai_config,
             **input_shapes,
         )

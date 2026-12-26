@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import argparse
 import gc
+import json
 import os
 from functools import partial
 from pathlib import Path
@@ -34,6 +36,7 @@ from utils_tests import (
     VALIDATE_EXPORT_ON_SHAPES_SLOW,
 )
 
+from optimum.commands.export.onnx import parse_args_onnx
 from optimum.exporters.error_utils import AtolError
 from optimum.exporters.onnx import (
     OnnxConfig,
@@ -41,6 +44,7 @@ from optimum.exporters.onnx import (
     export_models,
     get_metaclip_2_models_for_export,
     main_export,
+    onnx_export_from_model,
     validate_models_outputs,
 )
 from optimum.exporters.onnx.base import ConfigBehavior
@@ -531,3 +535,124 @@ class OnnxCustomExport(TestCase):
             )
 
         self.assertIn("custom or unsupported architecture", str(context.exception))
+
+
+@pytest.fixture
+def llama(tmp_path):
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=128,
+        pad_token_id=None,
+    )
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(37)
+        model = LlamaForCausalLM(config).eval()
+    model.config.name_or_path = str(tmp_path / "source")
+    model.save_pretrained(model.config.name_or_path)
+    return model
+
+
+def test_genai_cli_flag():
+    parser = argparse.ArgumentParser()
+    parse_args_onnx(parser)
+    args = ["-m", "source", "output"]
+    assert not parser.parse_args(args).genai_config
+    assert parser.parse_args([*args, "--genai-config"]).genai_config
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_genai_export(llama, tmp_path, enabled):
+    output = tmp_path / "export"
+    options = {"genai_config": True} if enabled else {}
+    main_export(
+        llama.config.name_or_path,
+        output,
+        task="text-generation-with-past",
+        library_name="transformers",
+        local_files_only=True,
+        do_validation=False,
+        **options,
+    )
+    path = output / "genai_config.json"
+    if not enabled:
+        assert not path.exists()
+        return
+
+    config = json.loads(path.read_text())
+    decoder = config["model"]["decoder"]
+    assert (output / decoder["filename"]).is_file()
+    assert decoder["num_key_value_heads"] == 2
+    assert decoder["num_attention_heads"] == 4
+    assert decoder["head_size"] == 8
+    assert config["model"]["pad_token_id"] == config["model"]["eos_token_id"] == 2
+    assert config["search"]["past_present_share_buffer"] is False
+    assert config["search"]["max_length"] == config["model"]["context_length"] == 128
+
+
+def test_genai_special_tokens(llama, tmp_path):
+    llama.generation_config.bos_token_id = 0
+    llama.generation_config.eos_token_id = [5, 2]
+    output = tmp_path / "export"
+    onnx_export_from_model(llama, output, task="text-generation-with-past", genai_config=True, do_validation=False)
+    config = json.loads((output / "genai_config.json").read_text())["model"]
+    assert config["bos_token_id"] == 0
+    assert config["eos_token_id"] == [5, 2]
+    assert config["pad_token_id"] == 5
+
+
+@pytest.mark.parametrize(
+    "options", [{"task": "text-generation"}, {"task": "text-generation-with-past", "no_dynamic_axes": True}]
+)
+def test_genai_rejects_unsupported_exports(llama, tmp_path, options):
+    output = tmp_path / "export"
+    with pytest.raises(ValueError, match="genai_config"):
+        onnx_export_from_model(llama, output, genai_config=True, do_validation=False, **options)
+    assert not output.exists()
+
+
+def test_genai_requires_eos(llama, tmp_path):
+    llama.generation_config.eos_token_id = None
+    llama.config.eos_token_id = None
+    output = tmp_path / "export"
+    with pytest.raises(ValueError, match="eos_token_id"):
+        onnx_export_from_model(llama, output, task="text-generation-with-past", genai_config=True, do_validation=False)
+    assert not (output / "genai_config.json").exists()
+
+
+def test_genai_rejects_mismatched_cache(llama, tmp_path):
+    from optimum.exporters.onnx.convert import _save_genai_config
+
+    onnx_export_from_model(llama, tmp_path, task="text-generation-with-past", do_validation=False)
+    llama.config.num_key_value_heads = 4
+    with pytest.raises(ValueError, match="KV cache"):
+        _save_genai_config(llama, tmp_path, ["model.onnx"])
+    assert not (tmp_path / "genai_config.json").exists()
+
+
+def test_genai_greedy_generation(llama, tmp_path):
+    import torch
+
+    og = pytest.importorskip("onnxruntime_genai", minversion="0.20.0")
+    output = tmp_path / "export"
+    onnx_export_from_model(llama, output, task="text-generation-with-past", genai_config=True)
+    prompt = torch.tensor([[1, 16, 29, 8]])
+    expected = llama.generate(prompt, attention_mask=torch.ones_like(prompt), max_new_tokens=4, do_sample=False)
+    model = og.Model(str(output))
+    params = og.GeneratorParams(model)
+    params.set_search_options(max_length=prompt.shape[1] + 4, do_sample=False)
+    generator = og.Generator(model, params)
+    generator.append_tokens(prompt[0].int().numpy())
+    # get_sequence can omit the final EOS token.
+    generated = prompt[0].tolist()
+    while not generator.is_done():
+        generator.generate_next_token()
+        generated.append(generator.get_next_tokens().item())
+    assert generated == expected[0].tolist()

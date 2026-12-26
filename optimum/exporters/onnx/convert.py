@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import json
 import multiprocessing as mp
 import os
 import traceback
@@ -918,6 +919,92 @@ def export(
     return export_output
 
 
+def _save_genai_config(model: PreTrainedModel, output: Path, onnx_files_subpaths: list[str]) -> None:
+    """Describe a single Llama decoder with a growing KV cache for ONNX Runtime GenAI."""
+    if len(onnx_files_subpaths) != 1:
+        raise ValueError("genai_config requires a single decoder graph.")
+
+    config = model.config
+    filename = onnx_files_subpaths[0]
+    # Check the final graph after optimization and post-processing, without loading external weights.
+    graph = onnx.load(output / filename, load_external_data=False).graph
+    inputs = {
+        "input_ids": "input_ids",
+        "attention_mask": "attention_mask",
+        "position_ids": "position_ids",
+        "past_key_names": "past_key_values.%d.key",
+        "past_value_names": "past_key_values.%d.value",
+    }
+    outputs = {
+        "logits": "logits",
+        "present_key_names": "present.%d.key",
+        "present_value_names": "present.%d.value",
+    }
+    expected_inputs = {"input_ids", "attention_mask", "position_ids"}
+    expected_outputs = {"logits"}
+    for layer in range(config.num_hidden_layers):
+        for kind in ("key", "value"):
+            expected_inputs.add(inputs[f"past_{kind}_names"] % layer)
+            expected_outputs.add(outputs[f"present_{kind}_names"] % layer)
+    if {v.name for v in graph.input} != expected_inputs or {v.name for v in graph.output} != expected_outputs:
+        raise ValueError("genai_config requires standard Llama decoder inputs and outputs with per-layer KV caches.")
+
+    head_size = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    for value in graph.input:
+        dims = value.type.tensor_type.shape.dim
+        if value.name.startswith("past_key_values."):
+            if (
+                len(dims) != 4
+                or dims[1].dim_value != config.num_key_value_heads
+                or dims[2].HasField("dim_value")
+                or dims[3].dim_value != head_size
+            ):
+                raise ValueError(f"genai_config requires a dynamic Llama KV cache, got incompatible {value.name}.")
+        elif len(dims) != 2 or dims[1].HasField("dim_value"):
+            raise ValueError(f"genai_config requires dynamic sequence lengths for {value.name}.")
+
+    def token_id(name):
+        value = getattr(model.generation_config, name, None)
+        return getattr(config, name, None) if value is None else value
+
+    eos = token_id("eos_token_id")
+    if eos is None or (isinstance(eos, list) and not eos):
+        raise ValueError("genai_config requires an eos_token_id.")
+    pad = token_id("pad_token_id")
+    if pad is None:
+        pad = eos[0] if isinstance(eos, list) else eos
+    bos = token_id("bos_token_id")
+    decoder = {
+        "filename": filename,
+        "head_size": head_size,
+        "hidden_size": config.hidden_size,
+        "num_attention_heads": config.num_attention_heads,
+        "num_hidden_layers": config.num_hidden_layers,
+        "num_key_value_heads": config.num_key_value_heads,
+        "inputs": inputs,
+        "outputs": outputs,
+    }
+    data = {
+        "model": {
+            "type": "llama",
+            "context_length": config.max_position_embeddings,
+            "vocab_size": config.vocab_size,
+            "bos_token_id": 1 if bos is None else bos,
+            "eos_token_id": eos,
+            "pad_token_id": pad,
+            "decoder": decoder,
+        },
+        "search": {
+            "max_length": config.max_position_embeddings,
+            "do_sample": False,
+            "num_beams": 1,
+            # The exported decoder concatenates past and new keys/values, without in-place updates.
+            "past_present_share_buffer": False,
+        },
+    }
+    (output / "genai_config.json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
 def onnx_export_from_model(
     model: PreTrainedModel | DiffusionPipeline,
     output: str | Path,
@@ -939,6 +1026,7 @@ def onnx_export_from_model(
     do_constant_folding: bool = True,
     slim: bool = False,
     dynamo: bool = False,
+    genai_config: bool = False,
     **kwargs_shapes,
 ):
     """Full-suite ONNX export function, exporting **from a pre-loaded PyTorch model**. This function is especially useful in case one needs to do modifications on the model, as overriding a forward call, before exporting to ONNX.
@@ -999,6 +1087,9 @@ def onnx_export_from_model(
             Use onnxslim to optimize the ONNX model.
         dynamo (bool, defaults to `False`):
             Use dynamo exporter (True) or torch script exporter (False).
+        genai_config (bool, defaults to `False`):
+            Write `genai_config.json` for ONNX Runtime GenAI. Requires a dynamic Llama export with
+            `task="text-generation-with-past"`.
         **kwargs_shapes (`Dict`):
             Shapes to use during inference. This argument allows to override the default shapes used during the ONNX export.
 
@@ -1053,6 +1144,17 @@ def onnx_export_from_model(
         float_dtype = "fp16"
     else:
         float_dtype = "fp32"
+
+    if genai_config and (
+        library_name != "transformers"
+        or model_type != "llama"
+        or task != "text-generation-with-past"
+        or no_dynamic_axes
+        or float_dtype == "bf16"
+    ):
+        raise ValueError(
+            "genai_config requires a dynamic fp32 or fp16 Llama export with task='text-generation-with-past'."
+        )
 
     # TODO: support onnx_config.py in the model repo
     if custom_architecture and custom_onnx_configs is None:
@@ -1280,3 +1382,6 @@ def onnx_export_from_model(
             raise RuntimeError(
                 f"An error occurred during validation, but the model was saved nonetheless at {output.as_posix()}"
             ) from e
+
+    if genai_config:
+        _save_genai_config(model, output, onnx_files_subpaths)

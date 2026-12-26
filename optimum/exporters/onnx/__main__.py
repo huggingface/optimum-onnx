@@ -87,6 +87,7 @@ def main_export(
     do_constant_folding: bool = True,
     slim: bool = False,
     dynamo: bool = False,
+    genai_config: bool = False,
     **kwargs_shapes,
 ):
     """Full-suite ONNX export function, exporting **from a model ID on Hugging Face Hub or a local model repository**.
@@ -173,6 +174,9 @@ def main_export(
             PyTorch-specific argument. If `True`, use onnxslim to optimize the ONNX model.
         dynamo (bool, defaults to `False`):
             Use dynamo exporter (True) or torch script exporter (False).
+        genai_config (bool, defaults to `False`):
+            Write `genai_config.json` for ONNX Runtime GenAI. Requires a dynamic Llama export with
+            `task="text-generation-with-past"`.
         **kwargs_shapes (`Dict`):
             Shapes to use during inference. This argument allows to override the default shapes used during the ONNX export.
 
@@ -420,6 +424,7 @@ def main_export(
         do_constant_folding=do_constant_folding,
         slim=slim,
         dynamo=dynamo,
+        genai_config=genai_config,
         **kwargs_shapes,
     )
 
@@ -452,9 +457,11 @@ def main():
         trust_remote_code=args.trust_remote_code,
         pad_token_id=args.pad_token_id,
         library_name=args.library_name,
+        no_dynamic_axes=args.no_dynamic_axes,
         do_constant_folding=not args.no_constant_folding,
         slim=args.slim,
         dynamo=args.dynamo,
+        genai_config=args.genai_config,
         **input_shapes,
     )
 
