@@ -73,7 +73,7 @@ optimum-cli export onnx --help
 usage: optimum-cli export onnx [-h] -m MODEL [--task TASK] [--opset OPSET] [--device DEVICE] [--dtype {fp32,fp16,bf16}] [--optimize {O1,O2,O3,O4}] [--monolith]
                                [--no-post-process] [--variant VARIANT] [--framework {pt}] [--atol ATOL] [--cache_dir CACHE_DIR] [--trust-remote-code]
                                [--pad_token_id PAD_TOKEN_ID] [--library-name {transformers,diffusers,timm,sentence_transformers}] [--model-kwargs MODEL_KWARGS]
-                               [--no-dynamic-axes] [--no-constant-folding] [--slim] [--dynamo] [--batch_size BATCH_SIZE] [--sequence_length SEQUENCE_LENGTH]
+                               [--no-dynamic-axes] [--no-constant-folding] [--slim] [--dynamo] [--genai-config] [--batch_size BATCH_SIZE] [--sequence_length SEQUENCE_LENGTH]
                                [--num_choices NUM_CHOICES] [--width WIDTH] [--height HEIGHT] [--num_channels NUM_CHANNELS] [--feature_size FEATURE_SIZE]
                                [--nb_max_frames NB_MAX_FRAMES] [--audio_sequence_length AUDIO_SEQUENCE_LENGTH] [--point_batch_size POINT_BATCH_SIZE]
                                [--nb_points_per_image NB_POINTS_PER_IMAGE] [--visual_seq_length VISUAL_SEQ_LENGTH]
@@ -128,6 +128,7 @@ Optional arguments:
   --slim                Enables onnxslim optimization.
   --dynamo              Selects dynamo exporter instead of torch script exporter (Option `dynamo=True` with `torch.onnx.export`),
                         this is the recommended option for opset >= 18.
+  --genai-config        Write genai_config.json for ONNX Runtime GenAI (Llama with text-generation-with-past).
 
 Input shapes (if necessary, this allows to override the shapes of the input given to the ONNX exporter, that requires an example input).:
   --batch_size BATCH_SIZE
@@ -267,6 +268,27 @@ and
 >>> gen_tokens = model.generate(**inputs)  # doctest: +SKIP
 >>> print(tokenizer.batch_decode(gen_tokens))  # doctest: +SKIP
 # prints ['My name is Arthur and I live in the United States of America. I am a member of the']
+```
+
+### Exporting a Llama decoder for ONNX Runtime GenAI
+
+To generate [`genai_config.json`](https://onnxruntime.ai/docs/genai/reference/config.html) alongside the decoder, pass `--genai-config`:
+
+```bash
+optimum-cli export onnx --model ./llama --task text-generation-with-past --genai-config ./onnx-llama
+```
+
+The same option is available as `genai_config=True` on `main_export` and `onnx_export_from_model`.
+It requires a single fp32 or fp16 Llama decoder with dynamic axes and the standard per-layer key/value inputs and outputs.
+The generated configuration uses greedy decoding and separate past and present buffers. It does not copy sampling settings from `generation_config.json`.
+
+You only need [ONNX Runtime GenAI](https://onnxruntime.ai/docs/genai/) for inference. Keep the exported graph, any external weights and the configuration together. For text input, also include the tokenizer files.
+
+```python
+import onnxruntime_genai as og
+
+model = og.Model("./onnx-llama")
+tokenizer = og.Tokenizer(model)
 ```
 
 ## Selecting a task
