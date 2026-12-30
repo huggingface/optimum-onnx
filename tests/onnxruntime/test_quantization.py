@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 from onnx import load as onnx_load
 from onnxruntime import __version__ as ort_version
@@ -174,6 +175,46 @@ class ORTDynamicQuantizationTest(unittest.TestCase):
                 if "weight" in initializer.name and "quantized" in initializer.name:
                     num_quantized_matmul += 1
             self.assertEqual(expected_quantized_matmuls, num_quantized_matmul)
+            gc.collect()
+
+    @parameterized.expand(
+        [
+            ("avx512_per_channel_default", AutoQuantizationConfig.avx512(is_static=False, per_channel=True), True),
+            ("arm64_per_channel_default", AutoQuantizationConfig.arm64(is_static=False, per_channel=True), True),
+            (
+                "avx512_vnni_per_channel_default",
+                AutoQuantizationConfig.avx512_vnni(is_static=False, per_channel=True),
+                True,
+            ),
+            (
+                "avx512_per_channel_reduce_range",
+                AutoQuantizationConfig.avx512(is_static=False, per_channel=True, reduce_range=True),
+                False,
+            ),
+            ("avx512_per_tensor", AutoQuantizationConfig.avx512(is_static=False, per_channel=False), False),
+            ("avx2_per_channel_uint8", AutoQuantizationConfig.avx2(is_static=False, per_channel=True), False),
+        ]
+    )
+    def test_dynamic_per_channel_qint8_non_vnni_warning(self, _name, qconfig, should_warn):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_dir = Path(tmp_dir)
+            model = ORTModelForSequenceClassification.from_pretrained(
+                "hf-internal-testing/tiny-random-distilbert", export=True
+            )
+            model.save_pretrained(tmp_dir)
+
+            quantizer = ORTQuantizer.from_pretrained(model)
+            with patch("optimum.onnxruntime.quantization.LOGGER.warning") as mock_warning:
+                quantizer.quantize(save_dir=output_dir, quantization_config=qconfig)
+
+            vpmaddubsw_warnings = [
+                call.args[0] for call in mock_warning.call_args_list if "VPMADDUBSW" in str(call.args[0])
+            ]
+            if should_warn:
+                self.assertEqual(len(vpmaddubsw_warnings), 1)
+                self.assertIn("reduce_range=True", vpmaddubsw_warnings[0])
+            else:
+                self.assertEqual(len(vpmaddubsw_warnings), 0)
             gc.collect()
 
 

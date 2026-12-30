@@ -323,6 +323,20 @@ class ORTQuantizer(OptimumQuantizer):
                     f"ONNX Runtime dynamic quantization activations data type should be QuantType.QUInt8 "
                     f"(got: {quantization_config.activations_dtype})."
                 )
+            if (
+                quantization_config.per_channel
+                and quantization_config.weights_dtype == QuantType.QInt8
+                and quantization_config.activations_dtype == QuantType.QUInt8
+                and not quantization_config.reduce_range
+            ):
+                LOGGER.warning(
+                    "Dynamic quantization with per_channel=True, signed int8 weights (QInt8), and "
+                    "reduce_range=False can suffer from int16 saturation in VPMADDUBSW and severe accuracy "
+                    "drops on x86 CPUs without VNNI (AVX2 and non-VNNI AVX-512, Intel or AMD). This depends "
+                    "on the CPU used at inference time, not the CPU used for quantization. Validate accuracy "
+                    "on the target hardware, or use reduce_range=True, per_channel=False, or "
+                    "AutoQuantizationConfig.avx2 (QUInt8 weights) if the model may run on non-VNNI x86 CPUs."
+                )
 
         LOGGER.info(
             f"Creating {'static' if quantization_config.is_static else 'dynamic'} quantizer: {quantization_config}"
