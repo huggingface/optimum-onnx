@@ -249,7 +249,10 @@ class QuantizationConfig:
             Whether we should quantize per-channel (also known as "per-row"). Enabling this can increase overall
             accuracy while making the quantized model heavier.
         reduce_range (`bool`, defaults to `False`):
-            Whether to use reduce-range 7-bits integers instead of 8-bits integers.
+            Whether to use reduce-range 7-bits integers instead of 8-bits integers for weights.
+            Recommended when running dynamically quantized `QInt8` (`u8/s8`) models with `per_channel=True` on x86
+            CPUs without VNNI (AVX2 and non-VNNI AVX-512, Intel or AMD) to avoid `VPMADDUBSW` int16 saturation.
+            This depends on the CPU used at inference time, not the CPU used for quantization.
         nodes_to_quantize (`List[str]`, defaults to `[]`):
             List of the nodes names to quantize. When unspecified, all nodes will be quantized. If empty, all nodes being operators from `operators_to_quantize` will be quantized.
         nodes_to_exclude (`List[str]`, defaults to `[]`):
@@ -398,6 +401,11 @@ class AutoQuantizationConfig:
     ):
         """Creates a [`~onnxruntime.QuantizationConfig`] fit for ARM64.
 
+        Note: this preset uses `u8/s8` (`QUInt8` activations, `QInt8` weights) with `reduce_range=False`.
+        If a dynamically quantized model produced with `per_channel=True` is later run on an x86 CPU without VNNI
+        (AVX2 or non-VNNI AVX-512, Intel or AMD), it can suffer from `VPMADDUBSW` int16 saturation and severe
+        accuracy drops. What matters is the CPU executing the model, not the one used for quantization.
+
         Args:
             is_static (`bool`):
                 Boolean flag to indicate whether we target static or dynamic quantization.
@@ -461,10 +469,10 @@ class AutoQuantizationConfig:
                 increase overall accuracy while making the quantized model heavier.
             reduce_range (`bool`, defaults to `False`):
                 Indicate whether to use 8-bits integers (False) or reduce-range 7-bits integers (True).
-                As a baseline, it is always recommended testing with full range (reduce_range = False) and then, if
-                accuracy drop is significant, to try with reduced range (reduce_range = True).
-                Intel's CPUs using AVX512 (non VNNI) can suffer from saturation issue when invoking
-                the VPMADDUBSW instruction. To counter this, one should use 7-bits rather than 8-bits integers.
+                Because `avx2` uses unsigned `QUInt8` weights (`u8/u8`), it avoids the `VPMADDUBSW` (`u8/s8`) int16
+                saturation issue that affects signed `QInt8` weights on x86 CPUs without VNNI (AVX2 and non-VNNI
+                AVX-512, Intel or AMD). Setting `reduce_range=True` can still be tested if accuracy drops on the
+                target inference CPU.
             nodes_to_quantize (`Optional[List[str]]`, defaults to `None`):
                 Specific nodes to quantize. If `None`, all nodes being operators from `operators_to_quantize` will be quantized.
             nodes_to_exclude (`Optional[List[str]]`, defaults to `None`):
@@ -516,10 +524,11 @@ class AutoQuantizationConfig:
                 increase overall accuracy while making the quantized model heavier.
             reduce_range (`bool`, defaults to `False`):
                 Indicate whether to use 8-bits integers (False) or reduce-range 7-bits integers (True).
-                As a baseline, it is always recommended testing with full range (reduce_range = False) and then, if
-                accuracy drop is significant, to try with reduced range (reduce_range = True).
-                Intel's CPUs using AVX512 (non VNNI) can suffer from saturation issue when invoking
-                the VPMADDUBSW instruction. To counter this, one should use 7-bits rather than 8-bits integers.
+                x86 CPUs without VNNI (both AVX2 and non-VNNI AVX-512, Intel or AMD) can suffer from int16 saturation
+                when executing `VPMADDUBSW` on `u8/s8` dynamic quantization, especially with `per_channel=True`, which
+                can cause severe accuracy drops. Because this depends on the CPU running the model at inference time
+                (not the CPU used for quantization), set `reduce_range=True` (7-bit weights) or validate accuracy on
+                the target hardware if the model may run on non-VNNI x86 CPUs.
             nodes_to_quantize (`Optional[List[str]]`, defaults to `None`):
                 Specific nodes to quantize. If `None`, all nodes being operators from `operators_to_quantize` will be quantized.
             nodes_to_exclude (`Optional[List[str]]`, defaults to `None`):
@@ -565,6 +574,13 @@ class AutoQuantizationConfig:
         is an x86 extension Instruction set and is a part of the AVX-512 ISA.
 
         AVX512 VNNI is designed to accelerate convolutional neural network for INT8 inference.
+
+        Note: this preset uses `u8/s8` (`QUInt8` activations, `QInt8` weights) with `reduce_range=False`.
+        Whether `VPDPBUSD` (32-bit accumulation) or `VPMADDUBSW` (16-bit pairwise sums) is used depends on the CPU
+        running the model at inference time, not the CPU used for quantization. Running a dynamically quantized
+        `per_channel=True` model from this preset on an x86 CPU without VNNI (AVX2 or non-VNNI AVX-512, Intel or AMD)
+        can cause severe accuracy drops; use `avx512(..., reduce_range=True)` or `avx2(...)` for portable x86
+        deployment.
 
         Args:
             is_static (`bool`):
