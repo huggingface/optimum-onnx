@@ -77,6 +77,25 @@ if is_transformers_version(">=", "4.55"):
 logger = get_logger(__name__)
 
 
+class ORTModelForCausalLMInputTest(unittest.TestCase):
+    def test_legacy_position_ids_with_cached_prefix(self):
+        model = ORTModelForCausalLM.__new__(ORTModelForCausalLM)
+        model.input_names = {"input_ids": 0, "position_ids": 1, "attention_mask": 2}
+        model.old_gpt_bigcode_modeling = False
+        cache = torch.zeros(2, 1, 3, 4)
+        input_ids = torch.tensor([[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]])
+
+        for length, expected in ((4, [[2], [3]]), (5, [[2, 3], [3, 4]])):
+            with self.subTest(length=length):
+                inputs = model._prepare_inputs_for_generation_legacy(
+                    input_ids[:, :length],
+                    attention_mask=input_ids[:, :length].ne(0),
+                    past_key_values=((cache, cache),),
+                )
+                torch.testing.assert_close(inputs["input_ids"], input_ids[:, 3:length])
+                torch.testing.assert_close(inputs["position_ids"], torch.tensor(expected))
+
+
 class ORTModelForCausalLMIntegrationTest(ORTModelTestMixin):
     SUPPORTED_ARCHITECTURES = [  # noqa: RUF012
         "bart",
